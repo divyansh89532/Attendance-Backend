@@ -15,7 +15,7 @@ def send_attendance_email(to_email: str, subject: str, plain_text_body: str, htm
     """
     try:
         # Connection string for Azure Communication Services
-        connection_string = "endpoint=https://ai-mailing.unitedstates.communication.azure.com/;accesskey=AVEVdvPHOzVUMAnXrGlm63cgvVPyWFuTQZLPxCona26mdeiqKif5JQQJ99AKACULyCphD9BDAAAAAZCSycfM"
+        connection_string = os.getenv("EMAIL_KEY")
         client = EmailClient.from_connection_string(connection_string)
 
         # Email message details
