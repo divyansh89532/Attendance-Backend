@@ -16,55 +16,49 @@ import logging
 from pathlib import Path
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, validator
-from typing import Optional
+from typing import Optional, List, Tuple, Any, Dict
 from bson import ObjectId
 import tempfile
 import jwt
 from passlib.context import CryptContext
 from datetime import datetime, timedelta
- 
+
 app = FastAPI()
 load_dotenv()
- 
+
 # Azure Blob Storage configuration
 AZURE_STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
 CONTAINER_NAME = os.getenv("CONTAINER_NAME")
- 
- 
+
 # Configure a logger for this module
 logger = logging.getLogger("detect_and_recognize")
-logger.setLevel(logging.DEBUG)  # or INFO in production
+logger.setLevel(logging.DEBUG)
 handler = logging.StreamHandler()
 formatter = logging.Formatter(
     "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 handler.setFormatter(formatter)
 logger.addHandler(handler)
- 
- 
- 
- 
+
 # Initialize Azure Blob Storage client
 blob_service_client = BlobServiceClient.from_connection_string(AZURE_STORAGE_CONNECTION_STRING)
 container_client = blob_service_client.get_container_client(CONTAINER_NAME)
- 
+
 # Allow CORS for React to communicate with FastAPI
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Replace * with your React app's domain in production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
- 
+
 # Initialize face detector and recognition
 face_detector = FaceDetector()
 face_recognition = FaceRecognition()
- 
+
 # Create Results directory if it doesn't exist
 os.makedirs("Results", exist_ok=True)
-
-
 
 # MongoDB configuration with PyMongo
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
@@ -81,8 +75,6 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 120
 
 security = HTTPBearer()
-
-
 
 # Pydantic models
 class UserBase(BaseModel):
@@ -154,37 +146,148 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
         raise credentials_exception
     return UserResponse(email=user["email"], id=str(user["_id"]))
 
-
-
-
-
- 
-def draw_bounding_boxes(frame, results):
+# UPDATED: Robust validation functions
+def validate_and_filter_detections(detections: List, embeddings: List) -> Tuple[List, List]:
     """
-    Draw bounding boxes with labels on the frame.
-    :param frame: Input frame.
-    :param results: List of results with bounding boxes, labels, and confidence.
+    Validate and filter out invalid face detections and embeddings.
     """
-    for result in results:
-        bbox = result[0][:4]  # Extract the first four values (x1, y1, x2, y2)
-        label = result[1]
-        confidence = result[2]
- 
-        x1, y1, x2, y2 = map(int, bbox)  # Ensure coordinates are integers
-        color = (0, 255, 0) if label != "Unknown" else (0, 255, 255)  # Green for known, Yellow for unknown
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(frame, f"{label} ({confidence:.2f})", (x1, y1 - 10),cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
- 
- 
-def save_attendance_to_db(section, attendance_data, date=None):
+    valid_detections = []
+    valid_embeddings = []
+    
+    if not detections or not embeddings:
+        return valid_detections, valid_embeddings
+    
+    for i, (detection, embedding) in enumerate(zip(detections, embeddings)):
+        try:
+            # Validate detection
+            if (detection is None or len(detection) < 4 or 
+                any(coord is None for coord in detection[:4])):
+                logger.warning(f"Invalid detection at index {i}: {detection}")
+                continue
+            
+            # Validate embedding
+            if (embedding is None or not hasattr(embedding, '__len__') or 
+                len(embedding) == 0 or not np.isfinite(embedding).all()):
+                logger.warning(f"Invalid embedding at index {i}")
+                continue
+            
+            # Check for reasonable bounding box dimensions
+            x1, y1, x2, y2 = detection[:4]
+            width = x2 - x1
+            height = y2 - y1
+            if width <= 5 or height <= 5:  # Too small to be a valid face
+                logger.warning(f"Detection too small at index {i}: {width}x{height}")
+                continue
+                
+            valid_detections.append(detection)
+            valid_embeddings.append(embedding)
+            
+        except Exception as e:
+            logger.error(f"Error validating detection {i}: {e}")
+            continue
+    
+    return valid_detections, valid_embeddings
+
+def validate_recognition_results(results: List) -> List:
+    """
+    Validate and normalize recognition results.
+    """
+    validated_results = []
+    for i, result in enumerate(results):
+        try:
+            if not result or len(result) < 3:
+                logger.warning(f"Result {i} has insufficient data: {result}")
+                continue
+                
+            # Ensure result has proper structure
+            bbox = result[0]
+            label = result[1] if len(result) > 1 else "Unknown"
+            confidence = result[2] if len(result) > 2 else 0.0
+            person_id = result[3] if len(result) > 3 else None
+            
+            # Validate bounding box
+            if bbox is None or len(bbox) < 4:
+                logger.warning(f"Result {i} has invalid bbox: {bbox}")
+                continue
+                
+            # Normalize confidence to float
+            try:
+                confidence_float = float(confidence)
+            except (ValueError, TypeError):
+                confidence_float = 0.0
+                
+            validated_results.append([bbox, label, confidence_float, person_id])
+            
+        except Exception as e:
+            logger.error(f"Error validating result {i}: {e}")
+            continue
+    
+    return validated_results
+
+# UPDATED: Robust bounding box drawing
+def draw_bounding_boxes(frame: np.ndarray, results: List):
+    """
+    Draw bounding boxes with labels on the frame with robust error handling.
+    """
+    for i, result in enumerate(results):
+        try:
+            # Validate result structure
+            if not result or len(result) < 4:
+                logger.warning(f"Result {i} has invalid structure: {result}")
+                continue
+                
+            # Extract and validate bounding box
+            bbox = result[0]
+            if bbox is None or len(bbox) < 4:
+                logger.warning(f"Result {i} has invalid bbox: {bbox}")
+                continue
+                
+            # Extract label and confidence with defaults
+            label = result[1] if result[1] is not None else "Unknown"
+            confidence = result[2] if result[2] is not None else 0.0
+            
+            # Convert coordinates to integers
+            x1, y1, x2, y2 = map(int, bbox[:4])
+            
+            # Validate coordinate logic
+            if x1 >= x2 or y1 >= y2:
+                logger.warning(f"Result {i} has invalid coordinates: ({x1}, {y1}, {x2}, {y2})")
+                continue
+                
+            # Ensure coordinates are within frame bounds
+            frame_height, frame_width = frame.shape[:2]
+            x1 = max(0, min(x1, frame_width - 1))
+            y1 = max(0, min(y1, frame_height - 1))
+            x2 = max(0, min(x2, frame_width - 1))
+            y2 = max(0, min(y2, frame_height - 1))
+            
+            # Set color based on label
+            color = (0, 255, 0) if label != "Unknown" else (0, 255, 255)
+            
+            # Draw bounding box
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            
+            # Prepare label text
+            try:
+                confidence_float = float(confidence)
+                label_text = f"{label} ({confidence_float:.2f})"
+            except (ValueError, TypeError):
+                label_text = f"{label} (N/A)"
+            
+            # Calculate text position (ensure it's within frame)
+            text_y = max(15, y1 - 10)
+            cv2.putText(frame, label_text, (x1, text_y), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+            
+        except Exception as e:
+            logger.error(f"Error drawing bounding box for result {i}: {e}")
+            continue
+
+def save_attendance_to_db(section: str, attendance_data: List, date: Optional[str] = None):
     """
     Save attendance records to a dedicated collection in MongoDB.
-    :param section: The class section
-    :param attendance_data: List of attendance records
-    :param date: Date of attendance (defaults to current date)
     """
     if date is None:
-        from datetime import datetime
         date = datetime.now().date().isoformat()
    
     collection_name = f"Attendance_{section}"
@@ -206,39 +309,33 @@ def save_attendance_to_db(section, attendance_data, date=None):
     )
    
     return result
- 
- 
- 
+
+# UPDATED: Main detection endpoint with robust error handling
 @app.post("/detect_and_recognize/")
 async def detect_and_recognize(file: UploadFile, section: str = Form()):
     """
     Endpoint to detect and recognize faces in a classroom image.
-    :param file: Uploaded classroom image file.
-    :param section: Section of the classroom.
-    :return: JSON with message, result_path, image_base64, identified_names.
     """
-    # 1) Ensure the "Results" directory exists (so cv2.imwrite + os.remove won't fail)
     results_dir = Path("Results")
     try:
         results_dir.mkdir(parents=True, exist_ok=True)
     except Exception as e:
-        # If even directory creation fails, log and return 500
         logger.error("Failed to create Results directory", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail="Internal Server Error: unable to prepare Results directory."
         )
- 
+
     try:
-        # 2) Read raw bytes from uploaded file
+        # Read raw bytes from uploaded file
         contents = await file.read()
         if not contents:
             raise HTTPException(
                 status_code=400,
                 detail="Uploaded file is empty. Please send a valid image."
             )
- 
-        # 3) Decode into OpenCV image
+
+        # Decode into OpenCV image
         np_arr = np.frombuffer(contents, np.uint8)
         frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
         if frame is None:
@@ -246,8 +343,8 @@ async def detect_and_recognize(file: UploadFile, section: str = Form()):
                 status_code=400,
                 detail="Failed to decode image. Ensure the file is a valid JPEG/PNG."
             )
- 
-        # 4) Run face detection
+
+        # Run face detection
         try:
             detections, embeddings = face_detector.detect_faces(frame)
         except Exception as det_err:
@@ -256,37 +353,39 @@ async def detect_and_recognize(file: UploadFile, section: str = Form()):
                 status_code=500,
                 detail="Internal Server Error: face detection failed."
             )
- 
-        if not detections:
-            # Return response with no faces detected instead of raising exception
+
+        # NEW: Validate and filter detections
+        valid_detections, valid_embeddings = validate_and_filter_detections(detections, embeddings)
+
+        if not valid_detections:
             return {
-                "message": "No faces detected in the image.",
+                "message": "No valid faces detected in the image.",
                 "result_path": "",
                 "image_base64": "",
                 "identified_names": []
             }
- 
-        # 5) Run face recognition
+
+        # Run face recognition only on valid detections
         try:
-            results = face_recognition.recognize_faces(detections, embeddings, section)
+            results = face_recognition.recognize_faces(valid_detections, valid_embeddings, section)
         except Exception as recog_err:
             logger.error("Error during face recognition", exc_info=True)
-            raise HTTPException(
-                status_code=500,
-                detail="Internal Server Error: face recognition failed."
-            )
- 
-        # 6) Draw bounding boxes on the frame
+            # Instead of failing completely, mark all as unknown
+            results = []
+            for detection in valid_detections:
+                results.append([detection, "Unknown", 0.0, None])
+
+        # NEW: Validate recognition results
+        validated_results = validate_recognition_results(results)
+
+        # Draw bounding boxes with validated results
         try:
-            draw_bounding_boxes(frame, results)
+            draw_bounding_boxes(frame, validated_results)
         except Exception as draw_err:
             logger.error("Error drawing bounding boxes", exc_info=True)
-            raise HTTPException(
-                status_code=500,
-                detail="Internal Server Error: drawing boxes failed."
-            )
- 
-        # 7) Save the processed image locally
+            # Don't fail the request, just continue without boxes
+
+        # Save the processed image locally
         local_result_path = results_dir / f"processed_{file.filename}"
         try:
             write_success = cv2.imwrite(str(local_result_path), frame)
@@ -298,8 +397,8 @@ async def detect_and_recognize(file: UploadFile, section: str = Form()):
                 status_code=500,
                 detail="Internal Server Error: failed to save processed image."
             )
- 
-        # 8) Encode processed image to base64
+
+        # Encode processed image to base64
         try:
             _, buffer = cv2.imencode(".jpg", frame)
             base64_image = base64.b64encode(buffer.tobytes()).decode("utf-8")
@@ -309,8 +408,8 @@ async def detect_and_recognize(file: UploadFile, section: str = Form()):
                 status_code=500,
                 detail="Internal Server Error: failed to encode image."
             )
- 
-        # 9) Upload to Azure Blob Storage
+
+        # Upload to Azure Blob Storage
         blob_name = f"{section}/recognized_images/processed_{file.filename}"
         try:
             container_client.upload_blob(
@@ -321,57 +420,53 @@ async def detect_and_recognize(file: UploadFile, section: str = Form()):
             )
         except Exception as azure_err:
             logger.error("Azure Blob upload failed", exc_info=True)
-            raise HTTPException(
-                status_code=500,
-                detail="Internal Server Error: failed to upload to storage."
-            )
- 
-        # 10) Extract identified names for the response
+            # Don't fail the request if Azure upload fails
+            logger.warning("Azure upload failed but continuing with response")
+
+        # Extract identified names from validated results
         identified_persons = []
-        for res in results:
-            person_data = {
-                "name": res[1],
-                "confidence": float(res[2]),
-                "id": res[3]  # Include the unique ID
-            }
-            identified_persons.append(person_data)
- 
-        # 11) Delete the local file
+        for res in validated_results:
+            try:
+                person_data = {
+                    "name": res[1] if res[1] else "Unknown",
+                    "confidence": float(res[2]) if res[2] is not None else 0.0,
+                    "id": res[3] if len(res) > 3 and res[3] is not None else "unknown"
+                }
+                identified_persons.append(person_data)
+            except (ValueError, TypeError, IndexError) as e:
+                logger.warning(f"Error extracting person data: {e}")
+                continue
+
+        # Delete the local file
         try:
             os.remove(local_result_path)
         except FileNotFoundError:
-            # If file is already gone or write failed earlier, just log a warning
             logger.warning(f"Tried to remove {local_result_path}, but file was not found.")
         except Exception as rm_err:
             logger.error(f"Failed to delete local file {local_result_path}", exc_info=True)
-            # We do NOT block the response—just log this error. Return success anyway.
- 
-        # 12) Return a successful JSON payload
+
+        # Return successful JSON payload
         return {
             "message": "Detection and recognition complete.",
             "result_path": str(local_result_path),
             "image_base64": base64_image,
             "identified_names": identified_persons,
         }
- 
+
     except HTTPException:
-        # If we raised a 400 or 422 explicitly above, let it pass through:
         raise
     except Exception as e:
-        # Catch-all: log full traceback, then return generic 500
         logger.error("Unhandled exception in detect_and_recognize", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail="Internal Server Error: an unexpected error occurred."
         )
- 
- 
+
+# UPDATED: Video processing with robust error handling
 @app.post("/detect_and_recognize_video/")
 async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
     """
-    Process uploaded video: run detection+recognition once per second, draw boxes,
-    write a processed video (same fps/resolution), upload to Azure (best-effort),
-    and return metadata with both names and IDs.
+    Process uploaded video with robust error handling for multiple faces.
     """
     results_dir = Path("Results")
     try:
@@ -379,13 +474,12 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
     except Exception:
         logger.exception("Failed to create Results directory")
         raise HTTPException(status_code=500, detail="Internal Server Error: unable to prepare Results directory.")
- 
+
     # Save uploaded file to temporary file safely
     try:
         suffix = Path(file.filename).suffix or ".mp4"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp_path = Path(tmp.name)
-            # read all bytes from UploadFile and write to temp file
             contents = await file.read()
             if not contents:
                 raise HTTPException(status_code=400, detail="Uploaded video is empty.")
@@ -395,115 +489,121 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
     except Exception:
         logger.exception("Failed to save uploaded video to temp file")
         raise HTTPException(status_code=400, detail="Failed to read uploaded video.")
- 
+
     def process_video(tmp_filepath: str, out_filepath: str, process_every_sec: int = 1):
         """
-        CPU-bound video processing: detect/recognize every `process_every_sec` seconds.
-        Writes out a video at same fps/resolution. Returns metadata dict.
+        CPU-bound video processing with robust error handling.
         """
-        identified_persons = []  # Changed from set to list to store person data with IDs
+        identified_persons = []
         first_processed_thumb = None
- 
+
         cap = cv2.VideoCapture(tmp_filepath)
         if not cap.isOpened():
             raise RuntimeError("cv2.VideoCapture failed to open the uploaded video.")
- 
+
         # Get properties (with fallbacks)
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
- 
+
         # Determine how many frames to skip = fps * seconds
         frame_step = max(1, int(round(fps * process_every_sec)))
- 
+
         # Prepare writer with same fps and resolution
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(out_filepath, fourcc, fps, (width, height))
         if not writer.isOpened():
-            # try alternate codec if mp4v fails
             fourcc = cv2.VideoWriter_fourcc(*"XVID")
             writer = cv2.VideoWriter(out_filepath, fourcc, fps, (width, height))
             if not writer.isOpened():
                 cap.release()
                 raise RuntimeError("Failed to open VideoWriter with mp4v/XVID codecs.")
- 
+
         last_annotated_frame = None
         frame_idx = 0
         processed_frame_count = 0
-        faces_detected = False  # Track if any faces were detected
- 
+        faces_detected = False
+
         try:
             while True:
                 ret, frame = cap.read()
                 if not ret:
                     break
                 frame_idx += 1
- 
-                # Decide whether to run detection on this frame (every `frame_step` frames)
+
                 if (frame_idx - 1) % frame_step == 0:
                     processed_frame_count += 1
-                    # Run face detection
+                    
+                    # Run face detection with error handling
                     try:
                         detections, embeddings = face_detector.detect_faces(frame)
-                    except Exception:
-                        logger.exception("Detection error on frame %d", frame_idx)
-                        detections = []
-                        embeddings = None
- 
+                        # FILTER INVALID DETECTIONS
+                        valid_detections, valid_embeddings = validate_and_filter_detections(detections, embeddings)
+                    except Exception as det_err:
+                        logger.warning(f"Detection error on frame {frame_idx}: {det_err}")
+                        valid_detections, valid_embeddings = [], []
+
                     results = []
-                    if detections:
-                        faces_detected = True  # Mark that at least one face was detected
+                    if valid_detections:
+                        faces_detected = True
                         try:
-                            results = face_recognition.recognize_faces(detections, embeddings, section)
-                        except Exception:
-                            logger.exception("Recognition error on frame %d", frame_idx)
-                            results = []
- 
-                        # collect identified persons with their IDs
-                        for r in results:
-                            if len(r) > 3 and r[1] and r[3]:  # Check if name and ID exist
-                                person_data = {
-                                    "name": r[1],
-                                    "id": r[3],
-                                    "confidence": float(r[2]) if len(r) > 2 else 0.0
-                                }
-                                # Check if this person (by ID) is already in our list
-                                existing_person = next((p for p in identified_persons if p["id"] == person_data["id"]), None)
-                                if not existing_person:
-                                    identified_persons.append(person_data)
- 
-                        # draw bounding boxes (function should operate in-place)
+                            results = face_recognition.recognize_faces(valid_detections, valid_embeddings, section)
+                        except Exception as recog_err:
+                            logger.warning(f"Recognition error on frame {frame_idx}: {recog_err}")
+                            # Mark all valid detections as unknown instead of failing
+                            for detection in valid_detections:
+                                results.append([detection, "Unknown", 0.0, None])
+
+                        # VALIDATE RESULTS before processing
+                        validated_results = validate_recognition_results(results)
+                        
+                        # Collect identified persons with error handling
+                        for r in validated_results:
+                            try:
+                                if len(r) > 3 and r[1] and r[3]:
+                                    person_data = {
+                                        "name": r[1],
+                                        "id": r[3],
+                                        "confidence": float(r[2]) if len(r) > 2 else 0.0
+                                    }
+                                    existing_person = next((p for p in identified_persons if p["id"] == person_data["id"]), None)
+                                    if not existing_person:
+                                        identified_persons.append(person_data)
+                            except Exception as e:
+                                logger.warning(f"Error collecting person data: {e}")
+                                continue
+
+                        # Draw bounding boxes with error handling
                         try:
-                            draw_bounding_boxes(frame, results)
-                        except Exception:
-                            logger.exception("Error drawing boxes on frame %d", frame_idx)
- 
-                    # Save this processed frame as the "last annotated" (so we can reuse for subsequent frames)
+                            draw_bounding_boxes(frame, validated_results)
+                        except Exception as draw_err:
+                            logger.warning(f"Error drawing boxes on frame {frame_idx}: {draw_err}")
+
                     last_annotated_frame = frame.copy()
- 
-                    # first processed frame thumbnail
+
                     if first_processed_thumb is None:
                         try:
                             _, buf = cv2.imencode(".jpg", frame)
                             first_processed_thumb = base64.b64encode(buf.tobytes()).decode("utf-8")
                         except Exception:
                             first_processed_thumb = None
- 
-                    # write the processed frame
+
                     writer.write(frame)
- 
+
                 else:
-                    # For non-processed frames, write the last annotated frame if available;
-                    # otherwise write the original un-annotated frame.
                     if last_annotated_frame is not None:
                         writer.write(last_annotated_frame)
                     else:
                         writer.write(frame)
+                        
+        except Exception as e:
+            logger.error(f"Video processing error: {e}")
+            raise
         finally:
             cap.release()
             writer.release()
- 
+
         # If no faces were detected in the entire video, return a special flag
         if not faces_detected:
             return {
@@ -514,7 +614,7 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
                 "total_frames": total_frames,
                 "processed_frame_count": processed_frame_count,
             }
- 
+
         return {
             "no_faces_detected": False,
             "identified_persons": identified_persons,
@@ -523,11 +623,11 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
             "total_frames": total_frames,
             "processed_frame_count": processed_frame_count,
         }
- 
+
     # Build output path & name
     processed_filename = f"processed_video_{Path(tmp_path).stem}.mp4"
     local_result_path = results_dir / processed_filename
- 
+
     # Run CPU-bound processing in threadpool
     try:
         result_meta = await run_in_threadpool(process_video, str(tmp_path), str(local_result_path), 1)
@@ -545,7 +645,7 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
         except Exception:
             pass
         raise HTTPException(status_code=500, detail="Internal Server Error during video processing.")
- 
+
     # Check if no faces were detected in the video
     if result_meta.get("no_faces_detected", False):
         # Clean up the output file since no faces were detected
@@ -570,7 +670,7 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
             "total_frames": result_meta.get("total_frames"),
             "processed_frame_count": result_meta.get("processed_frame_count"),
         }
- 
+
     # Try upload to Azure Blob (best-effort)
     blob_url = None
     blob_name = f"{section}/recognized_videos/{processed_filename}"
@@ -580,19 +680,18 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
                 name=blob_name,
                 data=f,
                 content_settings=ContentSettings(content_type="video/mp4"),
-                overwert=True,
+                overwrite=True,  # Fixed typo: overwert -> overwrite
             )
-        # obtain URL (depends on your client config)
         blob_url = container_client.get_blob_client(blob_name).url
     except Exception:
         logger.exception("Azure blob upload failed for processed video (non-fatal)")
- 
+
     # Cleanup: remove temporary uploaded file
     try:
         os.remove(tmp_path)
     except Exception:
         logger.warning("Could not remove temp uploaded file %s", tmp_path)
- 
+
     return {
         "message": "Video processed successfully.",
         "result_path": str(local_result_path),
@@ -603,42 +702,30 @@ async def detect_and_recognize_video(file: UploadFile, section: str = Form()):
         "total_frames": result_meta.get("total_frames"),
         "processed_frame_count": result_meta.get("processed_frame_count"),
     }
- 
- 
+
+# Existing routes remain the same but with minor error handling improvements
 @app.post("/register_person/")
 async def register_person(file: UploadFile, label: str = Form(...), Contact: int = Form(...), section: str = Form(), email: str = Form(), rollNumber: str = Form()):
-    """
-    Endpoint to register a new person using an image.
-    :param file: Uploaded registration image file.
-    :param label: Name of the person to register.
-    :param Contact: Contact of the person to register.
-    :param section: Section of the person to register.
-    :return: Success or error message.
-    """
     try:
         contents = await file.read()
         np_arr = np.frombuffer(contents, np.uint8)
         frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
- 
+
         if frame is None:
             raise HTTPException(status_code=400, detail="Failed to process the image. Ensure the file is a valid image.")
- 
+
         # Register the person
         message = face_recognition.register_person(frame, face_detector, label, Contact, section, email, rollNumber)
- 
+
         if message == "No face detected. Please try again.":
-            # Return error response instead of raising exception
             return {"error": "No face detected. Please try again."}
         else:
             return {"message": f"'{label}' has been successfully registered."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
- 
+
 @app.get("/get_registered_users/{section}")
 async def get_registered_users(section: str):
-    """
-    Get all registered users for a given section with their IDs.
-    """
     try:
         collection_name = f"Embeddings_{section}"
         collection = face_recognition.db[collection_name]
@@ -647,7 +734,7 @@ async def get_registered_users(section: str):
         registered_users = []
         for user in users:
             registered_users.append({
-                "id": str(user["_id"]),  # Convert ObjectId to string
+                "id": str(user["_id"]),
                 "name": user["label"],
                 "email": user.get("email", ""),
                 "rollNumber": user.get("rollNumber", ""),
@@ -657,13 +744,9 @@ async def get_registered_users(section: str):
         return {"registered_users": registered_users}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
- 
+
 @app.post("/submit_attendance/")
 async def submit_attendance(data: dict):
-    """
-    Endpoint to receive and save final attendance data using person IDs.
-    :param data: JSON data containing attendance information with IDs.
-    """
     try:
         section = data.get("section")
         attendance = data.get("attendance", [])
@@ -671,7 +754,6 @@ async def submit_attendance(data: dict):
         if not section or not attendance:
             raise HTTPException(status_code=400, detail="Section or attendance data is missing.")
        
-        # Retrieve the corresponding collection for the section
         collection_name = f"Embeddings_{section}"
         collection = face_recognition.db[collection_name]
        
@@ -684,18 +766,16 @@ async def submit_attendance(data: dict):
             if not person_id:
                 continue
                
-            # Find the person by ID in the specific section
             try:
-                from bson import ObjectId
                 person = collection.find_one({"_id": ObjectId(person_id)})
             except:
                 person = None
                
             if person:
-                # Send attendance notification
+                # send attendance notification
                 email_address = person.get("email")
                 name = person.get("label")
-               
+
                 # if email_address:
                 #     # Create a message based on attendance status
                 #     if present:
@@ -722,8 +802,7 @@ async def submit_attendance(data: dict):
                     "email_sent": False,
                     "error": "Person not found in section"
                 })
- 
-        # You might want to save the attendance results to a separate collection
+
         save_attendance_to_db(section, attendance_results)
        
         return {
@@ -732,29 +811,18 @@ async def submit_attendance(data: dict):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
-   
- 
+
 @app.get("/get_sections/")
 async def get_sections():
-    """
-    Fetch all distinct sections from the database.
-    """
     try:
-        # Query all collections starting with 'Embeddings_'
         collection_names = face_recognition.db.list_collection_names()
         sections = [name.replace("Embeddings_", "") for name in collection_names if name.startswith("Embeddings_")]
         return {"sections": sections}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
- 
- 
 
-# -----------------------
-# NEW: Attendance management / analytics routes
-# -----------------------
-
+# Attendance management routes
 from typing import Optional
-from fastapi import HTTPException
 from fastapi import Query
 
 @app.get("/attendance/sessions")
@@ -765,12 +833,6 @@ async def get_attendance_sessions(
     date_from: Optional[str] = Query(None, description="Filter sessions from this date (inclusive), format YYYY-MM-DD"),
     date_to: Optional[str] = Query(None, description="Filter sessions up to this date (inclusive), format YYYY-MM-DD")
 ):
-    """
-    Get attendance sessions.
-    - If `section` provided, read from collection Attendance_<section>.
-    - Otherwise, aggregate from all collections starting with 'Attendance_'.
-    Supports `limit`, `skip`, and optional date filtering.
-    """
     try:
         def serialize_doc(doc, section_name):
             return {
@@ -784,7 +846,6 @@ async def get_attendance_sessions(
                 "records": doc.get("records", []),
             }
 
-        # Build date filter if needed
         date_filter = {}
         if date_from:
             date_filter["$gte"] = date_from
@@ -796,7 +857,7 @@ async def get_attendance_sessions(
         if section:
             coll_name = f"Attendance_{section}"
             if coll_name not in face_recognition.db.list_collection_names():
-                return {"sessions": []}
+                return {"sections": []}
             coll = face_recognition.db[coll_name]
 
             query = {}
@@ -812,7 +873,6 @@ async def get_attendance_sessions(
             for doc in cursor:
                 sessions.append(serialize_doc(doc, section))
         else:
-            # collect from all Attendance_ collections
             all_docs = []
             for name in face_recognition.db.list_collection_names():
                 if not name.startswith("Attendance_"):
@@ -824,7 +884,6 @@ async def get_attendance_sessions(
                 for doc in coll.find(query):
                     section_name = name.replace("Attendance_", "")
                     all_docs.append(serialize_doc(doc, section_name))
-            # sort by date desc, then skip/limit
             all_docs.sort(key=lambda d: d.get("date") or "", reverse=True)
             sessions = all_docs[skip : skip + limit]
 
@@ -832,16 +891,12 @@ async def get_attendance_sessions(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
 
-
 @app.get("/attendance/stats")
 async def get_attendance_stats(
     section: str,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None
 ):
-    """
-    Get attendance statistics (time-series) for a section within date range.
-    """
     try:
         collection_name = f"Attendance_{section}"
         collection = face_recognition.db[collection_name]
@@ -871,20 +926,9 @@ async def get_attendance_stats(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
 
-
-
-
-
-
-
-
-
-
-
-
+# Auth routes
 @app.post("/register", response_model=Token)
 def register(user_data: UserCreate):
-    # Check if user already exists
     existing_user = users_collection.find_one({"email": user_data.email})
     if existing_user:
         raise HTTPException(
@@ -892,7 +936,6 @@ def register(user_data: UserCreate):
             detail="Email already registered"
         )
     
-    # Hash password and create user
     hashed_password = get_password_hash(user_data.password)
     user_dict = {
         "email": user_data.email,
@@ -902,7 +945,6 @@ def register(user_data: UserCreate):
     
     result = users_collection.insert_one(user_dict)
     
-    # Create access token
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
         data={"sub": user_data.email}, expires_delta=access_token_expires
@@ -918,7 +960,6 @@ def register(user_data: UserCreate):
 
 @app.post("/login", response_model=Token)
 def login(user_data: UserLogin):
-    # Find user
     user = users_collection.find_one({"email": user_data.email})
     if not user:
         raise HTTPException(
@@ -926,14 +967,12 @@ def login(user_data: UserLogin):
             detail="Invalid email or password"
         )
     
-    # Verify password
     if not verify_password(user_data.password, user["password"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
         )
     
-    # Create access token
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
         data={"sub": user_data.email}, expires_delta=access_token_expires
@@ -963,10 +1002,6 @@ def get_all_users():
 
 @app.get("/verify-token")
 def verify_token(current_user: UserResponse = Depends(get_current_user)):
-    """
-    Verify if the provided JWT token is still valid.
-    Returns user information if token is valid.
-    """
     return {
         "valid": True,
         "user": current_user,
@@ -975,31 +1010,7 @@ def verify_token(current_user: UserResponse = Depends(get_current_user)):
 
 @app.get("/")
 def root():
-    return {"message": "Auth API is running"}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    return {"message": "Backend API in Running!"}
 
 if __name__ == "__main__":
     uvicorn.run(app, host="localhost", port=8000)
